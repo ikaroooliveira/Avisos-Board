@@ -116,7 +116,7 @@ async function companies(el) {
   el.innerHTML = '<div id="f"></div><div id="t"></div>';
   const edit = (r = {}) => form($('#f'), [['name', 'Nome', 'text', 'req'], ['cnpj', 'CNPJ'], ['slug', 'Endereço (slug)', 'text', 'req'], ['color', 'Cor', 'color'], ['logo', 'Logotipo (até 2 MB)', 'file']],
     { color: '#0c3c84', ...r }, r.id ? 'Salvar empresa' : 'Cadastrar empresa', async v => {
-      const file = v.logo; delete v.logo; v.cnpj = v.cnpj || null; v.slug = v.slug.trim().toLowerCase();
+      const file = v.logo; delete v.logo; v.cnpj = v.cnpj || null; v.slug = v.slug.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9-]/g, '');
       if (file?.size) { v.logo_path = `${crypto.randomUUID()}.${file.type.split('/')[1]}`; await run(db.storage.from('logos').upload(v.logo_path, file)); }
       await save('companies', r.id, v); await reload();
     }, r.id && reload);
@@ -216,8 +216,13 @@ async function schedules(el) {
 }
 async function admins(el) {
   const list = await run(db.from('admins').select());
-  el.innerHTML = '<p>Máximo de 4. O usuário precisa existir no Supabase Authentication.</p><div id="f"></div><div id="t"></div>';
-  form($('#f'), [['email', 'E-mail', 'email', 'req']], {}, 'Adicionar administrador', async v => { await run(db.rpc('add_admin', { p_email: v.email })); await reload(); });
+  el.innerHTML = '<p>Máximo de 4 administradores.</p><div id="f"></div><div id="t"></div>';
+  form($('#f'), [['email', 'E-mail', 'email', 'req'], ['password', 'Senha inicial (mínimo 8)', 'password', 'req']], {}, 'Adicionar administrador', async v => {
+    const { data } = await db.auth.getSession();
+    const res = await fetch('/.netlify/functions/create-admin', { method: 'POST', headers: { authorization: 'Bearer ' + data.session.access_token }, body: JSON.stringify(v) });
+    alert(await res.text());
+    if (res.ok) await reload();
+  });
   table($('#t'), [['E-mail', r => r.email]], list, [['Remover', async r => { if (confirm('Remover este administrador?')) { await run(db.rpc('remove_admin', { p_id: r.user_id })); await reload(); } }]]);
 }
 
