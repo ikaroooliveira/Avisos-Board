@@ -61,7 +61,7 @@ function newPassword() {
   const f = form($('#f'), [['email', 'E-mail', 'email'], ['password', 'Nova senha (mínimo 8 caracteres)', 'password', 'req'], ['again', 'Repita a nova senha', 'password', 'req']], { email: me.email }, 'Salvar senha', async v => {
     if (v.password.length < 8) throw Error('Use ao menos 8 caracteres.');
     if (v.password !== v.again) throw Error('As senhas não são iguais.');
-    await run(db.auth.updateUser({ password: v.password }));
+    await run(db.auth.updateUser({ password: v.password, data: { trocar_senha: false } }));
     await db.auth.signOut(); me = null; admin = false; recovering = false;
     alert('Senha salva. Entre com a nova senha.'); go('/login');
   });
@@ -333,7 +333,7 @@ async function route() {
     if (linkError || (p === 'nova-senha' && !me)) {
       linkError = false; history.replaceState({}, '', '/login'); login(); app.insertAdjacentHTML('afterbegin', '<p class="err">Este link venceu ou já foi usado. Digite seu e-mail e peça um novo em "Esqueci ou quero criar minha senha".</p>'); return;
     }
-    if (recovering && me) return newPassword();
+    if ((recovering || me?.user_metadata?.trocar_senha) && me) return newPassword();
     if (p === 'login') return login();
     if ((p === 'admin' || p === 'escala' || !p) && !me) return login();
     if (p === 'admin') return admin ? await panel() : go('/escala');
