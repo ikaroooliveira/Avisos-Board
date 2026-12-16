@@ -175,8 +175,15 @@ function readStaff(data) {
   for (let o = 0; o + 4 <= b.length; o += 4 + view.getUint16(o + 2, true))
     if (view.getUint16(o, true) === 0x85) { bound = o; break; }
   if (sheet < 0 || bound < 0) return rows;
-  view.setUint32(bound + 4, sheet, true);
-  return toRows(XLSX.read(b, { type: 'array' }));
+  // remove o bloco inválido entre o fim dos dados gerais e o início real da aba
+  let end = 0;
+  while (end + 4 <= sheet && view.getUint16(end, true) !== 0x0a) end += 4 + view.getUint16(end + 2, true);
+  end += 4;
+  view.setUint32(bound + 4, end, true);
+  const fixed = new Uint8Array(end + b.length - sheet);
+  fixed.set(b.subarray(0, end));
+  fixed.set(b.subarray(sheet), end);
+  return toRows(XLSX.read(fixed, { type: 'array' }));
 }
 const slugify = v => v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 function staffImport(el, cs) {
