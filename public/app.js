@@ -10,7 +10,8 @@ const iso = d => d.toISOString().slice(0, 10);
 const addDays = (s, n) => { const d = new Date(s + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return iso(d); };
 const monday = (s = new Date().toLocaleDateString('sv')) => addDays(s, -((new Date(s + 'T12:00:00Z').getUTCDay() + 6) % 7));
 const hm = t => t ? t.slice(0, 5) : '';
-let me = null, admin = false, recovering = /type=(invite|recovery)/.test(location.hash);
+let me = null, admin = false, recovering = /type=(invite|recovery)/.test(location.hash) || location.pathname === '/nova-senha';
+let linkError = /error(_code)?=/.test(location.hash);
 
 function header(b, links) {
   // cor clara é escurecida para manter o texto dos botões legível
@@ -19,8 +20,9 @@ function header(b, links) {
   document.documentElement.style.setProperty('--c', c);
   $('#top').innerHTML = (b?.logo_path ? `<img src="${esc(logo(b.logo_path))}" alt="">` : '') + `<strong>${esc(b?.name || 'Avisos Board')}</strong>` +
     (links || []).map(([p, t]) => `<button class="alt" data-go="${p}">${t}</button>`).join('') +
-    (me ? '<button class="alt" id="out">Sair</button>' : '');
+    (me ? '<button class="alt" id="pw">Alterar senha</button><button class="alt" id="out">Sair</button>' : '');
   document.querySelectorAll('[data-go]').forEach(e => e.onclick = () => go(e.dataset.go));
+  if ($('#pw')) $('#pw').onclick = newPassword;
   if ($('#out')) $('#out').onclick = async () => { await db.auth.signOut(); me = null; go('/login'); };
 }
 
@@ -52,14 +54,18 @@ function login() {
     await run(db.auth.signInWithPassword(v)); await session();
     const next = sessionStorage.next; delete sessionStorage.next; go(next || (admin ? '/admin' : '/escala'));
   });
-  $('#forgot').onclick = async () => { try { await run(db.auth.resetPasswordForEmail(f.email.value, { redirectTo: location.origin + '/login' })); alert('Se a conta existir, você receberá um e-mail.'); } catch (x) { fail(x); } };
+  $('#forgot').onclick = async () => { try { await run(db.auth.resetPasswordForEmail(f.email.value, { redirectTo: location.origin + '/nova-senha' })); alert('Se a conta existir, você receberá um e-mail.'); } catch (x) { fail(x); } };
 }
 function newPassword() {
   header(null); app.innerHTML = '<div class="box"><h1>Definir senha</h1><div id="f"></div></div>';
-  form($('#f'), [['password', 'Nova senha (mínimo 8 caracteres)', 'password', 'req']], {}, 'Salvar senha', async v => {
+  const f = form($('#f'), [['email', 'E-mail', 'email'], ['password', 'Nova senha (mínimo 8 caracteres)', 'password', 'req'], ['again', 'Repita a nova senha', 'password', 'req']], { email: me.email }, 'Salvar senha', async v => {
     if (v.password.length < 8) throw Error('Use ao menos 8 caracteres.');
-    await run(db.auth.updateUser(v)); recovering = false; await session(); go(admin ? '/admin' : '/escala');
+    if (v.password !== v.again) throw Error('As senhas não são iguais.');
+    await run(db.auth.updateUser({ password: v.password }));
+    await db.auth.signOut(); me = null; admin = false; recovering = false;
+    alert('Senha salva. Entre com a nova senha.'); go('/login');
   });
+  f.email.readOnly = true;
 }
 
 async function mural(slug) {
@@ -324,6 +330,9 @@ async function route() {
   try {
     const p = location.pathname.replace(/^\/|\/$/g, '');
     app.innerHTML = '<p>Carregando…</p>';
+    if (linkError || (p === 'nova-senha' && !me)) {
+      linkError = false; history.replaceState({}, '', '/login'); login(); app.insertAdjacentHTML('afterbegin', '<p class="err">Este link venceu ou já foi usado. Digite seu e-mail e peça um novo em "Esqueci ou quero criar minha senha".</p>'); return;
+    }
     if (recovering && me) return newPassword();
     if (p === 'login') return login();
     if ((p === 'admin' || p === 'escala' || !p) && !me) return login();
