@@ -1,0 +1,241 @@
+const db = supabase.createClient(CFG.url, CFG.key);
+const $ = s => document.querySelector(s), app = $('#app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const run = async q => { const { data, error } = await q; if (error) throw error; return data; };
+const fail = e => alert(e.message || e);
+const go = p => { history.pushState({}, '', p); route(); };
+const logo = p => p ? db.storage.from('logos').getPublicUrl(p).data.publicUrl : '';
+const fmt = d => new Date(d).toLocaleDateString('pt-BR');
+const iso = d => d.toISOString().slice(0, 10);
+const addDays = (s, n) => { const d = new Date(s + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return iso(d); };
+const monday = (s = new Date().toLocaleDateString('sv')) => addDays(s, -((new Date(s + 'T12:00:00Z').getUTCDay() + 6) % 7));
+const hm = t => t ? t.slice(0, 5) : '';
+let me = null, admin = false, recovering = /type=(invite|recovery)/.test(location.hash);
+
+function header(b, links) {
+  // cor clara é escurecida para manter o texto dos botões legível
+  let c = b?.color || '#0c3c84', rgb = c.slice(1).match(/../g).map(x => parseInt(x, 16));
+  if (.299 * rgb[0] + .587 * rgb[1] + .114 * rgb[2] > 140) c = `color-mix(in srgb, ${c} 65%, black)`;
+  document.documentElement.style.setProperty('--c', c);
+  $('#top').innerHTML = (b?.logo_path ? `<img src="${esc(logo(b.logo_path))}" alt="">` : '') + `<strong>${esc(b?.name || 'Avisos Board')}</strong>` +
+    (links || []).map(([p, t]) => `<button class="alt" data-go="${p}">${t}</button>`).join('') +
+    (me ? '<button class="alt" id="out">Sair</button>' : '');
+  document.querySelectorAll('[data-go]').forEach(e => e.onclick = () => go(e.dataset.go));
+  if ($('#out')) $('#out').onclick = async () => { await db.auth.signOut(); me = null; go('/login'); };
+}
+
+// Formulário genérico: campos = [nome, rótulo, tipo, opções]
+function form(el, fields, val, label, submit, cancel) {
+  el.innerHTML = '<form>' + fields.map(([n, l, t = 'text', o]) => {
+    const v = val[n] ?? '', a = `name="${n}"`;
+    const input = t === 'select' ? `<select ${a}>${o.map(([k, x]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>`
+      : t === 'textarea' ? `<textarea ${a} rows="5" required>${esc(v)}</textarea>`
+      : t === 'checkbox' ? `<input type="checkbox" ${a} ${v ? 'checked' : ''}>`
+      : `<input type="${t}" ${a} ${t === 'file' ? 'accept="image/png,image/jpeg,image/webp"' : `value="${esc(v)}"`} ${o === 'req' ? 'required' : ''}>`;
+    return `<label class="${t === 'textarea' ? 'full' : ''}">${l}${input}</label>`;
+  }).join('') + `<button>${label}</button>${cancel ? '<button type="button" class="alt">Cancelar</button>' : ''}</form>`;
+  const f = el.firstChild;
+  f.onsubmit = async e => { e.preventDefault(); try { await submit(Object.fromEntries(new FormData(f)), f); } catch (x) { fail(x); } };
+  if (cancel) f.querySelector('.alt').onclick = cancel;
+  return f;
+}
+function table(el, head, rows, actions = []) {
+  el.innerHTML = `<div class="scroll"><table><tr>${head.map(h => `<th>${h[0]}</th>`).join('')}<th></th></tr>${rows.map((r, i) =>
+    `<tr>${head.map(h => `<td>${esc(h[1](r))}</td>`).join('')}<td>${actions.map(([t], j) => `<button class="alt" data-i="${i}" data-a="${j}">${t}</button>`).join(' ')}</td></tr>`).join('')}</table></div>${rows.length ? '' : '<p>Nada cadastrado ainda.</p>'}`;
+  el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => { try { await actions[b.dataset.a][1](rows[b.dataset.i]); } catch (x) { fail(x); } });
+}
+const card = n => `<article class="${n.important ? 'imp' : ''}"><h2>${esc(n.title)}</h2><small>${n.important ? 'Importante, ' : ''}${fmt(n.publish_at)}</small><p class="txt">${esc(n.body)}</p>${/^https?:\/\//i.test(n.link || '') ? `<a href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.link)}</a>` : ''}</article>`;
+
+function login() {
+  header(null); app.innerHTML = '<div class="box"><h1>Entrar</h1><div id="f"></div><button class="alt" id="forgot">Esqueci ou quero criar minha senha</button></div>';
+  const f = form($('#f'), [['email', 'E-mail', 'email', 'req'], ['password', 'Senha', 'password', 'req']], {}, 'Entrar', async v => {
+    await run(db.auth.signInWithPassword(v)); await session();
+    const next = sessionStorage.next; delete sessionStorage.next; go(next || (admin ? '/admin' : '/escala'));
+  });
+  $('#forgot').onclick = async () => { try { await run(db.auth.resetPasswordForEmail(f.email.value, { redirectTo: location.origin + '/login' })); alert('Se a conta existir, você receberá um e-mail.'); } catch (x) { fail(x); } };
+}
+function newPassword() {
+  header(null); app.innerHTML = '<div class="box"><h1>Definir senha</h1><div id="f"></div></div>';
+  form($('#f'), [['password', 'Nova senha (mínimo 8 caracteres)', 'password', 'req']], {}, 'Salvar senha', async v => {
+    if (v.password.length < 8) throw Error('Use ao menos 8 caracteres.');
+    await run(db.auth.updateUser(v)); recovering = false; await session(); go(admin ? '/admin' : '/escala');
+  });
+}
+
+async function mural(slug) {
+  const b = (await run(db.rpc('branding', { p_slug: slug })))[0];
+  if (!b) { header(null); app.innerHTML = '<h1>Empresa não encontrada</h1>'; return; }
+  if (!me) { sessionStorage.next = '/' + slug; login(); header(b); return; }
+  header(b, [admin ? ['/admin', 'Painel'] : ['/escala', 'Minha Escala']]);
+  const c = (await run(db.from('companies').select('id').eq('slug', slug)))[0];
+  if (!c) { app.innerHTML = '<p>Sua conta não tem acesso a este mural.</p>'; return; }
+  const list = await run(db.from('notices').select().or(`company_id.is.null,company_id.eq.${c.id}`)
+    .lte('publish_at', new Date().toISOString()).or(`expires_at.is.null,expires_at.gt.${new Date().toISOString()}`).order('publish_at', { ascending: false }).limit(100));
+  app.innerHTML = '<h1>Mural de comunicados</h1>' + (list.map(card).join('') || '<p>Nenhum aviso no momento.</p>');
+}
+
+async function week(el, empId, start) {
+  const rows = await run(db.from('shifts').select().eq('employee_id', empId).gte('day', start).lte('day', addDays(start, 6)));
+  el.innerHTML = `<p><button class="alt" data-w="-7">Semana anterior</button> <button class="alt" data-w="7">Próxima semana</button></p><div class="week">${[0, 1, 2, 3, 4, 5, 6].map(i => {
+    const d = addDays(start, i), s = rows.find(r => r.day === d);
+    const txt = !s ? 'Sem escala' : s.is_off ? '<b>Folga</b>' : `<b>${hm(s.start_time)} às ${hm(s.end_time)}</b>${s.break_start ? `<br>Intervalo ${hm(s.break_start)} às ${hm(s.break_end)}` : ''}`;
+    return `<div class="day ${s ? (s.is_off ? 'off' : 'work') : ''}">${new Date(d + 'T12:00').toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: '2-digit' })}<p>${txt}</p><small>${esc(s?.note)}</small></div>`;
+  }).join('')}</div>`;
+  el.querySelectorAll('[data-w]').forEach(b => b.onclick = () => week(el, empId, addDays(start, +b.dataset.w)).catch(fail));
+}
+async function myArea() {
+  const id = await run(db.rpc('my_employee'));
+  if (!id) { header(null, admin ? [['/admin', 'Painel']] : []); app.innerHTML = '<p>Não há cadastro de funcionário ativo para esta conta.</p>'; return; }
+  const e = await run(db.from('employees').select('*,companies(*)').eq('id', id).single());
+  header(e.companies, [['/' + e.companies.slug, 'Mural']]);
+  app.innerHTML = `<h1>Minha Escala</h1><p>${esc(e.name)}, matrícula ${esc(e.code)}<br>${esc(e.email)}</p><div id="w"></div>`;
+  await week($('#w'), id, monday());
+}
+
+const tabs = { Dashboard: dash, Avisos: notices, Empresas: companies, 'Funcionários': employees, 'Importar escala': importer, Escalas: schedules, Administradores: admins };
+let tab = 'Dashboard';
+async function panel() {
+  header(null);
+  app.innerHTML = `<nav>${Object.keys(tabs).map(t => `<button class="${t === tab ? 'on' : ''}">${t}</button>`).join('')}</nav><div id="v"></div>`;
+  app.querySelectorAll('nav button').forEach(b => b.onclick = () => { tab = b.textContent; panel().catch(fail); });
+  await tabs[tab]($('#v'));
+}
+const allCompanies = () => run(db.from('companies').select().order('name'));
+const reload = () => panel();
+const remove = (t, r) => async () => { if (confirm('Excluir definitivamente?')) { await run(db.from(t).delete().eq('id', r.id)); await reload(); } };
+const save = (t, id, v) => run(id ? db.from(t).update(v).eq('id', id) : db.from(t).insert(v));
+
+async function dash(el) {
+  const counts = await Promise.all([['companies', 'Empresas'], ['notices', 'Avisos'], ['employees', 'Funcionários'], ['imports', 'Importações']].map(async ([t, l]) => {
+    const { count, error } = await db.from(t).select('*', { count: 'exact', head: true }); if (error) throw error; return `<article><h2>${count}</h2>${l}</article>`;
+  }));
+  el.innerHTML = `<div class="week">${counts.join('')}</div>`;
+}
+async function companies(el) {
+  const list = await allCompanies();
+  el.innerHTML = '<div id="f"></div><div id="t"></div>';
+  const edit = (r = {}) => form($('#f'), [['name', 'Nome', 'text', 'req'], ['cnpj', 'CNPJ'], ['slug', 'Endereço (slug)', 'text', 'req'], ['color', 'Cor', 'color'], ['logo', 'Logotipo (até 2 MB)', 'file']],
+    { color: '#0c3c84', ...r }, r.id ? 'Salvar empresa' : 'Cadastrar empresa', async v => {
+      const file = v.logo; delete v.logo; v.cnpj = v.cnpj || null; v.slug = v.slug.trim().toLowerCase();
+      if (file?.size) { v.logo_path = `${crypto.randomUUID()}.${file.type.split('/')[1]}`; await run(db.storage.from('logos').upload(v.logo_path, file)); }
+      await save('companies', r.id, v); await reload();
+    }, r.id && reload);
+  edit();
+  table($('#t'), [['Nome', r => r.name], ['CNPJ', r => r.cnpj], ['Endereço', r => '/' + r.slug], ['Cor', r => r.color]], list,
+    [['Editar', edit], ['Mural', r => go('/' + r.slug)], ['Excluir', r => remove('companies', r)()]]);
+}
+const local = d => d ? new Date(new Date(d) - new Date(d).getTimezoneOffset() * 6e4).toISOString().slice(0, 16) : '';
+async function notices(el) {
+  const cs = await allCompanies(), list = await run(db.from('notices').select().order('publish_at', { ascending: false }).limit(200));
+  el.innerHTML = '<div id="f"></div><div id="p"></div><div id="t"></div>';
+  const edit = (r = {}) => {
+    const f = form($('#f'), [['company_id', 'Destino', 'select', [['', 'Todas as empresas'], ...cs.map(c => [c.id, c.name])]], ['title', 'Título', 'text', 'req'], ['body', 'Mensagem', 'textarea'], ['link', 'Link (https://)', 'url'], ['publish_at', 'Publicar em', 'datetime-local', 'req'], ['expires_at', 'Expira em (opcional)', 'datetime-local'], ['important', 'Importante', 'checkbox']],
+      { ...r, publish_at: local(r.publish_at || new Date()), expires_at: local(r.expires_at) }, r.id ? 'Salvar aviso' : 'Publicar aviso', async v => {
+        await save('notices', r.id, { ...v, company_id: v.company_id || null, link: v.link || null, important: !!v.important, publish_at: new Date(v.publish_at).toISOString(), expires_at: v.expires_at ? new Date(v.expires_at).toISOString() : null });
+        await reload();
+      }, r.id && reload);
+    const preview = () => { const v = Object.fromEntries(new FormData(f)); $('#p').innerHTML = '<small>Pré-visualização</small>' + card({ ...v, publish_at: v.publish_at || new Date() }); };
+    f.oninput = preview; preview();
+  };
+  edit();
+  table($('#t'), [['Título', r => r.title], ['Destino', r => cs.find(c => c.id === r.company_id)?.name || 'Todas'], ['Publicação', r => fmt(r.publish_at)], ['Expira', r => r.expires_at ? fmt(r.expires_at) : '']], list,
+    [['Editar', edit], ['Excluir', r => remove('notices', r)()]]);
+}
+async function employees(el) {
+  const cs = await allCompanies(), list = await run(db.from('employees').select().order('name'));
+  el.innerHTML = '<div id="f"></div><div id="t"></div>';
+  const edit = (r = {}) => form($('#f'), [['company_id', 'Empresa', 'select', cs.map(c => [c.id, c.name])], ['name', 'Nome', 'text', 'req'], ['email', 'E-mail @opcaonet.com.br', 'email', 'req'], ['code', 'Matrícula', 'text', 'req'], ['active', 'Acesso ativo', 'checkbox']],
+    { active: true, ...r }, r.id ? 'Salvar funcionário' : 'Cadastrar funcionário', async v => {
+      v.email = v.email.trim().toLowerCase(); v.code = v.code.trim(); v.active = !!v.active;
+      await save('employees', r.id, v); await reload();
+    }, r.id && reload);
+  edit();
+  table($('#t'), [['Nome', r => r.name], ['E-mail', r => r.email], ['Matrícula', r => r.code], ['Empresa', r => cs.find(c => c.id === r.company_id)?.name], ['Acesso', r => r.active ? 'Ativo' : 'Inativo']], list, [
+    ['Editar', edit],
+    ['Convidar', async r => { const { data } = await db.auth.getSession(); const res = await fetch('/.netlify/functions/invite', { method: 'POST', headers: { authorization: 'Bearer ' + data.session.access_token }, body: JSON.stringify({ email: r.email }) }); alert(await res.text()); }],
+    ['Excluir', r => remove('employees', r)()]]);
+}
+
+const COLS = ['matricula', 'email', 'data', 'entrada', 'saida', 'intervalo_inicio', 'intervalo_fim', 'folga', 'observacao'];
+const xDate = v => {
+  if (typeof v === 'number') return iso(new Date(Math.round((v - 25569) * 864e5)));
+  const m = String(v).trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/); if (!m) return null;
+  const s = `${m[3]}-${m[2]}-${m[1]}`, d = new Date(s + 'T12:00:00Z'); return !isNaN(d) && iso(d) === s ? s : null;
+};
+const xTime = v => {
+  if (v === '') return null;
+  if (typeof v === 'number' && v >= 0 && v < 1) { const m = Math.round(v * 1440); return `${String(m / 60 | 0).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; }
+  return /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(v).trim()) ? String(v).trim().padStart(5, '0') : undefined;
+};
+function parse(sheet, emps, start) {
+  const seen = new Set();
+  return sheet.map((raw, i) => {
+    const r = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.trim().toLowerCase(), v])), errors = [];
+    const code = String(r.matricula ?? '').trim(), mail = String(r.email ?? '').trim().toLowerCase();
+    const a = emps.find(e => e.code === code), b = emps.find(e => e.email === mail), e = a || b;
+    if (!e || (code && a !== e) || (mail && b !== e)) errors.push('funcionário não identificado ou dados divergentes'); else if (!e.active) errors.push('funcionário inativo');
+    const day = xDate(r.data); if (!day || day < start || day > addDays(start, 6)) errors.push('data inválida ou fora da semana');
+    const off = /^(s|sim|x|folga)$/i.test(String(r.folga ?? '').trim());
+    const [start_time, end_time, break_start, break_end] = ['entrada', 'saida', 'intervalo_inicio', 'intervalo_fim'].map(k => off ? null : xTime(r[k] ?? ''));
+    if (!off && (!start_time || !end_time || break_start === undefined || break_end === undefined || !break_start !== !break_end)) errors.push('horário inválido ou incompleto');
+    if (e && day) { if (seen.has(e.id + day)) errors.push('linha duplicada'); seen.add(e.id + day); }
+    return { line: i + 2, name: e?.name || code || mail, errors, data: { employee_id: e?.id, day, is_off: off, start_time, end_time, break_start, break_end, note: String(r.observacao ?? '').slice(0, 300) } };
+  });
+}
+async function importer(el) {
+  const emps = await run(db.from('employees').select()), history = await run(db.from('imports').select().order('created_at', { ascending: false }).limit(30));
+  el.innerHTML = '<button class="alt" id="m">Baixar planilha modelo</button><div id="f"></div><div id="p"></div><h2>Histórico</h2><div id="t"></div>';
+  $('#m').onclick = () => { const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([COLS]), 'Escala'); XLSX.writeFile(wb, 'modelo-escala.xlsx'); };
+  const f = form($('#f'), [['week', 'Segunda-feira da semana', 'date', 'req'], ['xlsx', 'Planilha .xlsx', 'file']], { week: monday() }, 'Pré-visualizar', async v => {
+    const file = v.xlsx; $('#p').innerHTML = '';
+    if (!/\.xlsx$/i.test(file.name) || file.size > 2e6) throw Error('Envie um arquivo .xlsx de até 2 MB.');
+    if (monday(v.week) !== v.week) throw Error('Escolha uma segunda-feira.');
+    const wb = XLSX.read(await file.arrayBuffer());
+    const rows = parse(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' }), emps, v.week), bad = rows.filter(r => r.errors.length).length;
+    if (!rows.length) throw Error('Planilha vazia.');
+    $('#p').innerHTML = `<p class="${bad ? 'err' : ''}">${rows.length} linhas, ${bad} com erro.</p><div id="pt"></div>${bad ? '<p>Corrija a planilha e envie novamente.</p>' : '<button id="ok">Confirmar importação</button>'}`;
+    table($('#pt'), [['Linha', r => r.line], ['Funcionário', r => r.name], ['Data', r => r.data.day], ['Jornada', r => r.data.is_off ? 'Folga' : `${r.data.start_time || '?'} às ${r.data.end_time || '?'}`], ['Intervalo', r => r.data.break_start ? `${r.data.break_start} às ${r.data.break_end}` : ''], ['Observação', r => r.data.note], ['Erros', r => r.errors.join('; ')]], rows);
+    if (!bad) $('#ok').onclick = async () => {
+      const args = { p_week: v.week, p_file: file.name, p_rows: rows.map(r => r.data), p_replace: false };
+      let { error } = await db.rpc('import_schedule', args);
+      if (error?.message === 'JA_EXISTE') {
+        if (!confirm('Já há escala nesta semana. Substituir a dos funcionários desta planilha?')) return;
+        ({ error } = await db.rpc('import_schedule', { ...args, p_replace: true }));
+      }
+      if (error) return fail(error);
+      alert('Escala importada.'); reload().catch(fail);
+    };
+  });
+  f.xlsx.accept = '.xlsx';
+  table($('#t'), [['Arquivo', r => r.file_name], ['Semana', r => fmt(r.week_start + 'T12:00')], ['Linhas', r => r.row_count], ['Enviado em', r => fmt(r.created_at)]], history);
+}
+async function schedules(el) {
+  const list = await run(db.from('employees').select().order('name'));
+  el.innerHTML = '<div id="t"></div><h2 id="n"></h2><div id="w"></div>';
+  table($('#t'), [['Nome', r => r.name], ['Matrícula', r => r.code]], list, [['Ver escala', async r => { $('#n').textContent = r.name; await week($('#w'), r.id, monday()); }]]);
+}
+async function admins(el) {
+  const list = await run(db.from('admins').select());
+  el.innerHTML = '<p>Máximo de 4. O usuário precisa existir no Supabase Authentication.</p><div id="f"></div><div id="t"></div>';
+  form($('#f'), [['email', 'E-mail', 'email', 'req']], {}, 'Adicionar administrador', async v => { await run(db.rpc('add_admin', { p_email: v.email })); await reload(); });
+  table($('#t'), [['E-mail', r => r.email]], list, [['Remover', async r => { if (confirm('Remover este administrador?')) { await run(db.rpc('remove_admin', { p_id: r.user_id })); await reload(); } }]]);
+}
+
+async function session() {
+  me = (await db.auth.getSession()).data.session?.user || null;
+  admin = me ? await run(db.rpc('is_admin')) : false;
+}
+async function route() {
+  try {
+    const p = location.pathname.replace(/^\/|\/$/g, '');
+    app.innerHTML = '<p>Carregando…</p>';
+    if (recovering && me) return newPassword();
+    if (p === 'login') return login();
+    if ((p === 'admin' || p === 'escala' || !p) && !me) return login();
+    if (p === 'admin') return admin ? await panel() : go('/escala');
+    if (p === 'escala' || !p) return !p && admin ? go('/admin') : await myArea();
+    await mural(p.toLowerCase());
+  } catch (e) { app.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+window.onpopstate = route;
+session().then(route);
