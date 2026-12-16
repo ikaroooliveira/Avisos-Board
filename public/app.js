@@ -141,9 +141,84 @@ async function notices(el) {
   table($('#t'), [['Título', r => r.title], ['Destino', r => cs.find(c => c.id === r.company_id)?.name || 'Todas'], ['Publicação', r => fmt(r.publish_at)], ['Expira', r => r.expires_at ? fmt(r.expires_at) : '']], list,
     [['Editar', edit], ['Excluir', r => remove('notices', r)()]]);
 }
+// Lê o relatório "Relação de Empregados - Pessoal": empresa, código, nome e e-mail
+function parseStaff(matrix) {
+  const clean = v => String(v ?? '').trim();
+  const mails = new Set(), out = [];
+  let company = '', cols = null;
+  matrix.forEach(r => {
+    const cells = r.map(clean);
+    if (cells.some(c => c.startsWith('Página'))) { company = cells[0]; return; } // cabeçalho de cada empresa
+    if (['Código', 'Nome', 'Email'].every(t => cells.includes(t))) { cols = ['Código', 'Nome', 'Email'].map(t => cells.indexOf(t)); return; }
+    if (!cols) return;
+    const [code, name, mail] = cols.map(i => cells[i] ?? ''), email = mail.toLowerCase();
+    if (!/^\d+$/.test(code) || !name) return;
+    let error = '';
+    if (!/^[^@\s]+@opcaonet\.com\.br$/.test(email)) error = 'sem e-mail @opcaonet.com.br';
+    else if (mails.has(email)) error = 'e-mail repetido';
+    if (!error) mails.add(email);
+    out.push({ company, code, name, email, error });
+  });
+  if (!out.length) throw Error('Nenhum funcionário encontrado. Confira o modelo da planilha.');
+  return out;
+}
+// O sistema que gera o relatório grava o .xls com o ponteiro da aba errado; aqui ele é corrigido em memória
+function readStaff(data) {
+  const toRows = wb => XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+  const rows = toRows(XLSX.read(data, { type: 'array' }));
+  if (rows.length) return rows;
+  const b = Uint8Array.from(XLSX.CFB.find(XLSX.CFB.read(data, { type: 'array' }), 'Workbook').content);
+  const view = new DataView(b.buffer);
+  let sheet = -1, bound = -1;
+  for (let i = 4; i + 8 < b.length && sheet < 0; i++)
+    if (view.getUint32(i, true) === 0x00100809 && view.getUint16(i + 4, true) === 0x0600 && view.getUint16(i + 6, true) === 0x10) sheet = i;
+  for (let o = 0; o + 4 <= b.length; o += 4 + view.getUint16(o + 2, true))
+    if (view.getUint16(o, true) === 0x85) { bound = o; break; }
+  if (sheet < 0 || bound < 0) return rows;
+  view.setUint32(bound + 4, sheet, true);
+  return toRows(XLSX.read(b, { type: 'array' }));
+}
+const slugify = v => v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+function staffImport(el, cs) {
+  el.innerHTML = '<h2>Importar planilha de funcionários</h2><div id="sf"></div><div id="sp"></div>';
+  const f = form($('#sf'), [['staff', 'Arquivo .xls ou .xlsx', 'file']], {}, 'Pré-visualizar', async v => {
+    $('#sp').innerHTML = '';
+    if (!/\.xlsx?$/i.test(v.staff.name) || v.staff.size > 2e6) throw Error('Envie um arquivo .xls ou .xlsx de até 2 MB.');
+    const rows = parseStaff(readStaff(new Uint8Array(await v.staff.arrayBuffer())));
+    const good = rows.filter(r => !r.error), names = [...new Set(good.map(r => r.company))];
+    $('#sp').innerHTML = `<p>${good.length} prontos, ${rows.length - good.length} serão ignorados. Escolha o destino de cada empresa da planilha:</p><form>${names.map((n, i) => {
+      const found = cs.find(c => slugify(c.name) === slugify(n));
+      return `<label>${esc(n)} (${good.filter(r => r.company === n).length})<select name="c${i}"><option value="">Não importar</option><option value="new">Criar empresa com este nome</option>${cs.map(c => `<option value="${c.id}" ${c === found ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>`;
+    }).join('')}<button>Confirmar importação</button></form><div id="st"></div>`;
+    table($('#st'), [['Empresa', r => r.company], ['Matrícula', r => r.code], ['Nome', r => r.name], ['E-mail', r => r.email], ['Problema', r => r.error]], [...rows].sort((a, b) => !!b.error - !!a.error));
+    const map = $('#sp form');
+    map.onsubmit = async e => {
+      e.preventDefault();
+      const button = map.querySelector('button'); button.disabled = true;
+      try {
+        const data = [];
+        for (const [i, n] of names.entries()) {
+          let id = map[`c${i}`].value;
+          if (!id) continue;
+          if (id === 'new') {
+            const found = (await allCompanies()).find(c => c.slug === slugify(n));
+            id = found ? found.id : (await run(db.from('companies').insert({ name: n, slug: slugify(n) }).select().single())).id;
+          }
+          good.filter(r => r.company === n).forEach(({ code, name, email }) => data.push({ company_id: id, code, name, email }));
+        }
+        if (!data.length) throw Error('Escolha ao menos uma empresa.');
+        // quem já tem o mesmo e-mail é atualizado, sem duplicar
+        await run(db.from('employees').upsert(data, { onConflict: 'email' }));
+        alert(`${data.length} funcionários importados.`); await reload();
+      } catch (x) { fail(x); button.disabled = false; }
+    };
+  });
+  f.staff.accept = '.xls,.xlsx';
+}
 async function employees(el) {
   const cs = await allCompanies(), list = await run(db.from('employees').select().order('name'));
-  el.innerHTML = '<div id="f"></div><div id="t"></div>';
+  el.innerHTML = '<div id="f"></div><div id="s"></div><div id="t"></div>';
+  staffImport($('#s'), cs);
   const edit = (r = {}) => form($('#f'), [['company_id', 'Empresa', 'select', cs.map(c => [c.id, c.name])], ['name', 'Nome', 'text', 'req'], ['email', 'E-mail @opcaonet.com.br', 'email', 'req'], ['code', 'Matrícula', 'text', 'req'], ['active', 'Acesso ativo', 'checkbox']],
     { active: true, ...r }, r.id ? 'Salvar funcionário' : 'Cadastrar funcionário', async v => {
       v.email = v.email.trim().toLowerCase(); v.code = v.code.trim(); v.active = !!v.active;
@@ -172,7 +247,7 @@ function parse(sheet, emps, start) {
   return sheet.map((raw, i) => {
     const r = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.trim().toLowerCase(), v])), errors = [];
     const code = String(r.matricula ?? '').trim(), mail = String(r.email ?? '').trim().toLowerCase();
-    const a = emps.find(e => e.code === code), b = emps.find(e => e.email === mail), e = a || b;
+    const b = emps.find(e => e.email === mail), same = emps.filter(e => e.code === code), a = same.find(e => e === b) || (same.length === 1 ? same[0] : undefined), e = b || a;
     if (!e || (code && a !== e) || (mail && b !== e)) errors.push('funcionário não identificado ou dados divergentes'); else if (!e.active) errors.push('funcionário inativo');
     const day = xDate(r.data); if (!day || day < start || day > addDays(start, 6)) errors.push('data inválida ou fora da semana');
     const off = /^(s|sim|x|folga)$/i.test(String(r.folga ?? '').trim());
