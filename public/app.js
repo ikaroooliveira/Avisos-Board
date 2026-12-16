@@ -224,18 +224,26 @@ function staffImport(el, cs) {
 }
 async function employees(el) {
   const cs = await allCompanies(), list = await run(db.from('employees').select().order('name'));
-  el.innerHTML = '<div id="f"></div><div id="s"></div><div id="t"></div>';
+  el.innerHTML = '<div id="f"></div><div id="s"></div><h2 id="total"></h2><div id="t"></div>';
   staffImport($('#s'), cs);
-  const edit = (r = {}) => form($('#f'), [['company_id', 'Empresa', 'select', cs.map(c => [c.id, c.name])], ['name', 'Nome', 'text', 'req'], ['email', 'E-mail @opcaonet.com.br', 'email', 'req'], ['code', 'Matrícula', 'text', 'req'], ['active', 'Acesso ativo', 'checkbox']],
+  const edit = (r = {}) => { const f = form($('#f'), [['company_id', 'Empresa', 'select', cs.map(c => [c.id, c.name])], ['name', 'Nome', 'text', 'req'], ['email', 'E-mail @opcaonet.com.br', 'email', 'req'], ['code', 'Matrícula', 'text', 'req'], ['active', 'Acesso ativo', 'checkbox']],
     { active: true, ...r }, r.id ? 'Salvar funcionário' : 'Cadastrar funcionário', async v => {
       v.email = v.email.trim().toLowerCase(); v.code = v.code.trim(); v.active = !!v.active;
       await save('employees', r.id, v); await reload();
     }, r.id && reload);
-  edit();
-  table($('#t'), [['Nome', r => r.name], ['E-mail', r => r.email], ['Matrícula', r => r.code], ['Empresa', r => cs.find(c => c.id === r.company_id)?.name], ['Acesso', r => r.active ? 'Ativo' : 'Inativo']], list, [
-    ['Editar', edit],
+    // a lista acompanha a empresa selecionada no formulário
+    f.company_id.onchange = () => show(f.company_id.value);
+    show(f.company_id.value);
+  };
+  const show = id => {
+    const mine = list.filter(e => e.company_id === id);
+    $('#total').textContent = `${mine.length} funcionário(s) nesta empresa`;
+    table($('#t'), [['Nome', r => r.name], ['E-mail', r => r.email], ['Matrícula', r => r.code], ['Empresa', r => cs.find(c => c.id === r.company_id)?.name], ['Acesso', r => r.active ? 'Ativo' : 'Inativo']], mine, [
+    ['Editar', r => { edit(r); window.scrollTo(0, 0); }],
     ['Convidar', async r => { const { data } = await db.auth.getSession(); const res = await fetch('/.netlify/functions/invite', { method: 'POST', headers: { authorization: 'Bearer ' + data.session.access_token }, body: JSON.stringify({ email: r.email }) }); alert(await res.text()); }],
     ['Excluir', r => remove('employees', r)()]]);
+  };
+  edit();
 }
 
 const COLS = ['matricula', 'email', 'data', 'entrada', 'saida', 'intervalo_inicio', 'intervalo_fim', 'folga', 'observacao'];
