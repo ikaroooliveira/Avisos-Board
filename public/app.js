@@ -14,7 +14,7 @@ let me = null, admin = false, recovering = /type=(invite|recovery)/.test(locatio
 let linkError = /error(_code)?=/.test(location.hash);
 
 function header(b, links, mural) {
-  $('#top').className = mural && b?.logo_path ? 'mural' : '';
+  $('#top').className = mural && b?.logo_path ? 'mural' : b ? '' : 'brand';
   // cor clara é escurecida para manter o texto dos botões legível
   let c = b?.color || '#0c3c84', rgb = c.slice(1).match(/../g).map(x => parseInt(x, 16));
   if (.299 * rgb[0] + .587 * rgb[1] + .114 * rgb[2] > 140) c = `color-mix(in srgb, ${c} 65%, black)`;
@@ -44,13 +44,13 @@ function form(el, fields, val, label, submit, cancel) {
 }
 function table(el, head, rows, actions = []) {
   el.innerHTML = `<div class="scroll"><table><tr>${head.map(h => `<th>${h[0]}</th>`).join('')}<th></th></tr>${rows.map((r, i) =>
-    `<tr>${head.map(h => `<td>${esc(h[1](r))}</td>`).join('')}<td>${actions.map(([t], j) => `<button class="alt" data-i="${i}" data-a="${j}">${t}</button>`).join(' ')}</td></tr>`).join('')}</table></div>${rows.length ? '' : '<p>Nada cadastrado ainda.</p>'}`;
+    `<tr>${head.map(h => `<td>${h[2] ? h[2](r) : ''}${esc(h[1](r))}</td>`).join('')}<td>${actions.map(([t], j) => `<button class="alt" data-i="${i}" data-a="${j}">${t}</button>`).join(' ')}</td></tr>`).join('')}</table></div>${rows.length ? '' : '<p>Nada cadastrado ainda.</p>'}`;
   el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => { try { await actions[b.dataset.a][1](rows[b.dataset.i], b); } catch (x) { fail(x); } });
 }
 const card = n => `<article class="${n.important ? 'imp' : ''}"><h2>${esc(n.title)}</h2><small>${n.important ? 'Importante, ' : ''}${fmt(n.publish_at)}</small><p class="txt">${esc(n.body)}</p>${/^https?:\/\//i.test(n.link || '') ? `<a href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.link)}</a>` : ''}</article>`;
 
 function login() {
-  header(null); app.innerHTML = '<div class="box"><h1>Entrar</h1><div id="f"></div><button class="alt" id="forgot">Esqueci ou quero criar minha senha</button></div>';
+  header(null); app.innerHTML = '<div class="hero"><div class="box"><h1>Entrar</h1><div id="f"></div><button class="alt" id="forgot">Esqueci ou quero criar minha senha</button></div><aside><h2>Avisos Board</h2><p>Os comunicados da empresa e a sua escala de trabalho em um só lugar.</p></aside></div>';
   const f = form($('#f'), [['email', 'E-mail', 'email', 'req'], ['password', 'Senha', 'password', 'req']], {}, 'Entrar', async v => {
     await run(db.auth.signInWithPassword(v)); await session();
     const next = sessionStorage.next; delete sessionStorage.next; go(next || (admin ? '/admin' : '/escala'));
@@ -138,7 +138,7 @@ async function companies(el) {
       await save('companies', r.id, v); await reload();
     }, r.id && reload);
   edit();
-  table($('#t'), [['Nome', r => r.name], ['CNPJ', r => r.cnpj], ['Endereço', r => '/' + r.slug], ['Cor', r => r.color]], list,
+  table($('#t'), [['Nome', r => r.name, r => r.logo_path ? `<img class="mini" src="${esc(logo(r.logo_path))}" alt="">` : '<span class="mini"></span>'], ['CNPJ', r => r.cnpj], ['Endereço', r => '/' + r.slug], ['Cor', r => r.color]], list,
     [['Editar', edit], ['Mural', r => go('/' + r.slug)], ['Excluir', r => remove('companies', r)()]]);
 }
 const local = d => d ? new Date(new Date(d) - new Date(d).getTimezoneOffset() * 6e4).toISOString().slice(0, 16) : '';
