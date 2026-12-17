@@ -44,7 +44,7 @@ function form(el, fields, val, label, submit, cancel) {
 function table(el, head, rows, actions = []) {
   el.innerHTML = `<div class="scroll"><table><tr>${head.map(h => `<th>${h[0]}</th>`).join('')}<th></th></tr>${rows.map((r, i) =>
     `<tr>${head.map(h => `<td>${esc(h[1](r))}</td>`).join('')}<td>${actions.map(([t], j) => `<button class="alt" data-i="${i}" data-a="${j}">${t}</button>`).join(' ')}</td></tr>`).join('')}</table></div>${rows.length ? '' : '<p>Nada cadastrado ainda.</p>'}`;
-  el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => { try { await actions[b.dataset.a][1](rows[b.dataset.i]); } catch (x) { fail(x); } });
+  el.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => { try { await actions[b.dataset.a][1](rows[b.dataset.i], b); } catch (x) { fail(x); } });
 }
 const card = n => `<article class="${n.important ? 'imp' : ''}"><h2>${esc(n.title)}</h2><small>${n.important ? 'Importante, ' : ''}${fmt(n.publish_at)}</small><p class="txt">${esc(n.body)}</p>${/^https?:\/\//i.test(n.link || '') ? `<a href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.link)}</a>` : ''}</article>`;
 
@@ -80,22 +80,32 @@ async function mural(slug) {
   app.innerHTML = '<h1>Mural de comunicados</h1>' + (list.map(card).join('') || '<p>Nenhum aviso no momento.</p>');
 }
 
-async function week(el, empId, start) {
-  const rows = await run(db.from('shifts').select().eq('employee_id', empId).gte('day', start).lte('day', addDays(start, 6)));
-  el.innerHTML = `<p><button class="alt" data-w="-7">Semana anterior</button> <button class="alt" data-w="7">Próxima semana</button></p><div class="week">${[0, 1, 2, 3, 4, 5, 6].map(i => {
-    const d = addDays(start, i), s = rows.find(r => r.day === d);
-    const txt = !s ? 'Sem escala' : s.is_off ? '<b>Folga</b>' : `<b>${hm(s.start_time)} às ${hm(s.end_time)}</b>${s.break_start ? `<br>Intervalo ${hm(s.break_start)} às ${hm(s.break_end)}` : ''}`;
-    return `<div class="day ${s ? (s.is_off ? 'off' : 'work') : ''}">${new Date(d + 'T12:00').toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: '2-digit' })}<p>${txt}</p><small>${esc(s?.note)}</small></div>`;
-  }).join('')}</div>`;
-  el.querySelectorAll('[data-w]').forEach(b => b.onclick = () => week(el, empId, addDays(start, +b.dataset.w)).catch(fail));
+async function month(el, empId, ref) {
+  const first = ref.slice(0, 7) + '-01', d0 = new Date(first + 'T12:00:00Z');
+  const total = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + 1, 0)).getUTCDate(), last = addDays(first, total - 1);
+  const rows = await run(db.from('shifts').select().eq('employee_id', empId).gte('day', first).lte('day', last));
+  const title = d0.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const days = Array.from({ length: total }, (_, i) => {
+    const d = addDays(first, i), s = rows.find(r => r.day === d);
+    const txt = !s ? '' : s.is_off ? '<b>Folga</b>' : `<b>${hm(s.start_time)}<br>${hm(s.end_time)}</b>${s.break_start ? `<small>Int. ${hm(s.break_start)} - ${hm(s.break_end)}</small>` : ''}`;
+    return `<div class="cell ${s ? (s.is_off ? 'folga' : 'trab') : ''}"><span>${i + 1}</span>${txt}${s?.note ? `<small>${esc(s.note)}</small>` : ''}</div>`;
+  });
+  el.innerHTML = `<div class="cal-top"><button class="alt" data-m="-1" aria-label="Mês anterior">‹</button><strong>${title[0].toUpperCase() + title.slice(1)}</strong><button class="alt" data-m="1" aria-label="Próximo mês">›</button></div>
+    <div class="month">${['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'].map(n => `<div class="dow">${n}</div>`).join('')}${'<div></div>'.repeat((d0.getUTCDay() + 6) % 7)}${days.join('')}</div>
+    <p class="legend"><i class="trab"></i>Trabalho <i class="folga"></i>Folga <i></i>Sem escala</p>`;
+  el.querySelectorAll('[data-m]').forEach(b => b.onclick = () => {
+    const n = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + Number(b.dataset.m), 1));
+    month(el, empId, iso(n)).catch(fail);
+  });
 }
+const today = () => new Date().toLocaleDateString('sv');
 async function myArea() {
   const id = await run(db.rpc('my_employee'));
   if (!id) { header(null, admin ? [['/admin', 'Painel']] : []); app.innerHTML = '<p>Não há cadastro de funcionário ativo para esta conta.</p>'; return; }
   const e = await run(db.from('employees').select('*,companies(*)').eq('id', id).single());
   header(e.companies, [['/' + e.companies.slug, 'Mural']]);
   app.innerHTML = `<h1>Minha Escala</h1><p>${esc(e.name)}, matrícula ${esc(e.code)}<br>${esc(e.email)}</p><div id="w"></div>`;
-  await week($('#w'), id, monday());
+  await month($('#w'), id, today());
 }
 
 const tabs = { Dashboard: dash, Avisos: notices, Empresas: companies, 'Funcionários': employees, 'Importar escala': importer, Escalas: schedules, Administradores: admins };
@@ -307,8 +317,17 @@ async function importer(el) {
 }
 async function schedules(el) {
   const list = await run(db.from('employees').select().order('name'));
-  el.innerHTML = '<div id="t"></div><h2 id="n"></h2><div id="w"></div>';
-  table($('#t'), [['Nome', r => r.name], ['Matrícula', r => r.code]], list, [['Ver escala', async r => { $('#n').textContent = r.name; await week($('#w'), r.id, monday()); }]]);
+  el.innerHTML = '<div id="t"></div>';
+  table($('#t'), [['Nome', r => r.name], ['Matrícula', r => r.code]], list, [['Ver escala', async (r, button) => {
+    // abre o calendário logo abaixo da pessoa; clicar de novo fecha
+    const tr = button.closest('tr'), open = tr.nextElementSibling?.classList.contains('drop');
+    $('#t').querySelectorAll('.drop').forEach(x => x.remove());
+    $('#t').querySelectorAll('[data-a]').forEach(x => x.textContent = 'Ver escala');
+    if (open) return;
+    tr.insertAdjacentHTML('afterend', '<tr class="drop"><td colspan="3"><div>Carregando…</div></td></tr>');
+    button.textContent = 'Fechar';
+    await month(tr.nextElementSibling.querySelector('div'), r.id, today());
+  }]]);
 }
 async function admins(el) {
   const list = await run(db.from('admins').select());
