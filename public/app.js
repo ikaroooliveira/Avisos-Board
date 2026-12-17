@@ -263,58 +263,87 @@ async function employees(el) {
   edit();
 }
 
-const COLS = ['matricula', 'email', 'data', 'entrada', 'saida', 'intervalo_inicio', 'intervalo_fim', 'folga', 'observacao'];
-const xDate = v => {
-  if (typeof v === 'number') return iso(new Date(Math.round((v - 25569) * 864e5)));
-  const m = String(v).trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/); if (!m) return null;
-  const s = `${m[3]}-${m[2]}-${m[1]}`, d = new Date(s + 'T12:00:00Z'); return !isNaN(d) && iso(d) === s ? s : null;
-};
-const xTime = v => {
-  if (v === '') return null;
-  if (typeof v === 'number' && v >= 0 && v < 1) { const m = Math.round(v * 1440); return `${String(m / 60 | 0).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; }
-  return /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(v).trim()) ? String(v).trim().padStart(5, '0') : undefined;
-};
-function parse(sheet, emps, start) {
-  const seen = new Set();
-  return sheet.map((raw, i) => {
-    const r = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.trim().toLowerCase(), v])), errors = [];
-    const code = String(r.matricula ?? '').trim(), mail = String(r.email ?? '').trim().toLowerCase();
-    const b = emps.find(e => e.email === mail), same = emps.filter(e => e.code === code), a = same.find(e => e === b) || (same.length === 1 ? same[0] : undefined), e = b || a;
-    if (!e || (code && a !== e) || (mail && b !== e)) errors.push('funcionário não identificado ou dados divergentes'); else if (!e.active) errors.push('funcionário inativo');
-    const day = xDate(r.data); if (!day || day < start || day > addDays(start, 6)) errors.push('data inválida ou fora da semana');
-    const off = /^(s|sim|x|folga)$/i.test(String(r.folga ?? '').trim());
-    const [start_time, end_time, break_start, break_end] = ['entrada', 'saida', 'intervalo_inicio', 'intervalo_fim'].map(k => off ? null : xTime(r[k] ?? ''));
-    if (!off && (!start_time || !end_time || break_start === undefined || break_end === undefined || !break_start !== !break_end)) errors.push('horário inválido ou incompleto');
-    if (e && day) { if (seen.has(e.id + day)) errors.push('linha duplicada'); seen.add(e.id + day); }
-    return { line: i + 2, name: e?.name || code || mail, errors, data: { employee_id: e?.id, day, is_off: off, start_time, end_time, break_start, break_end, note: String(r.observacao ?? '').slice(0, 300) } };
+const DAYS = ['SEGUNDA', 'TERÇA', 'QUARTA', 'QUINTA', 'SEXTA', 'SÁBADO', 'DOMINGO'];
+// Aceita: FOLGA | 08:00-18:00 | 08:00-12:00 13:00-18:00 | outro texto (férias, atestado) como folga com observação
+function parseCell(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const none = { start_time: null, end_time: null, break_start: null, break_end: null };
+  if (!/\d/.test(text)) return { ...none, is_off: true, note: /^folga$/i.test(text) ? '' : text.slice(0, 300) };
+  const re = /(\d{1,2})(?:[:h](\d{2})?)?/gi, t = [...text.matchAll(re)].map(m => [+m[1], +(m[2] || 0)]);
+  if (![2, 4].includes(t.length) || t.some(([h, m]) => h > 23 || m > 59)) return { error: true };
+  const v = t.map(([h, m]) => `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+  return { is_off: false, note: '', start_time: v[0], end_time: v[v.length - 1], break_start: v.length === 4 ? v[1] : null, break_end: v.length === 4 ? v[2] : null };
+}
+// sheets = [{ name, rows }]: coluna A = nome, B a H = segunda a domingo
+function parseScale(sheets, emps, companies) {
+  const people = [], problems = [];
+  sheets.forEach(({ name: sheet, rows }) => rows.slice(1).forEach(r => {
+    const name = String(r[0] ?? '').trim(), week = [1, 2, 3, 4, 5, 6, 7].map(i => parseCell(r[i]));
+    if (!name || week.every(c => !c)) return; // linha sem preenchimento é ignorada
+    let found = emps.filter(e => slugify(e.name) === slugify(name));
+    if (found.length > 1) found = found.filter(e => slugify(companies.find(c => c.id === e.company_id)?.name || '').startsWith(slugify(sheet).split('-')[0]));
+    const bad = DAYS.filter((_, i) => week[i]?.error);
+    if (bad.length) problems.push({ sheet, name, error: 'horário não entendido: ' + bad.join(', ') });
+    else if (found.length !== 1) problems.push({ sheet, name, error: found.length ? 'nome repetido no sistema' : 'não cadastrado no sistema' });
+    else if (!found[0].active) problems.push({ sheet, name, error: 'funcionário inativo' });
+    else people.push({ sheet, name, id: found[0].id, week });
+  }));
+  return { people, problems };
+}
+function expandMonth(people, ym) {
+  const rows = [];
+  people.forEach(p => {
+    for (let d = ym + '-01'; d.startsWith(ym); d = addDays(d, 1)) {
+      const c = p.week[(new Date(d + 'T12:00:00Z').getUTCDay() + 6) % 7];
+      if (c) rows.push({ employee_id: p.id, day: d, ...c });
+    }
   });
+  return rows;
 }
 async function importer(el) {
-  const emps = await run(db.from('employees').select()), history = await run(db.from('imports').select().order('created_at', { ascending: false }).limit(30));
-  el.innerHTML = '<button class="alt" id="m">Baixar planilha modelo</button><div id="f"></div><div id="p"></div><h2>Histórico</h2><div id="t"></div>';
-  $('#m').onclick = () => { const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([COLS]), 'Escala'); XLSX.writeFile(wb, 'modelo-escala.xlsx'); };
-  const f = form($('#f'), [['week', 'Segunda-feira da semana', 'date', 'req'], ['xlsx', 'Planilha .xlsx', 'file']], { week: monday() }, 'Pré-visualizar', async v => {
+  const emps = await run(db.from('employees').select().order('name')), cs = await allCompanies();
+  const history = await run(db.from('imports').select().order('created_at', { ascending: false }).limit(30));
+  el.innerHTML = `<p>Uma aba por empresa: nome na coluna A e um dia da semana em cada coluna. Escreva <b>FOLGA</b>, <b>08:00-18:00</b> ou <b>08:00-12:00 13:00-18:00</b>. A semana se repete no mês inteiro.</p>
+    <button class="alt" id="m">Baixar planilha com os funcionários</button><div id="f"></div><div id="p"></div><h2>Histórico</h2><div id="t"></div>`;
+  $('#m').onclick = () => {
+    const wb = XLSX.utils.book_new(), used = new Set();
+    cs.forEach(c => {
+      const names = emps.filter(e => e.company_id === c.id && e.active).map(e => [e.name]);
+      if (!names.length) return;
+      const base = c.name.replace(/[\\\/?*\[\]:]/g, ' ').slice(0, 28).trim();
+      let title = base;
+      for (let i = 2; used.has(title.toLowerCase()); i++) title = `${base} ${i}`;
+      used.add(title.toLowerCase());
+      const ws = XLSX.utils.aoa_to_sheet([['NOME', ...DAYS], ...names]);
+      ws['!cols'] = [{ wch: 42 }, ...DAYS.map(() => ({ wch: 24 }))];
+      XLSX.utils.book_append_sheet(wb, ws, title);
+    });
+    XLSX.writeFile(wb, 'escala.xlsx');
+  };
+  const f = form($('#f'), [['month', 'Mês da escala', 'month', 'req'], ['xlsx', 'Planilha .xlsx', 'file']], { month: today().slice(0, 7) }, 'Pré-visualizar', async v => {
     const file = v.xlsx; $('#p').innerHTML = '';
     if (!/\.xlsx$/i.test(file.name) || file.size > 2e6) throw Error('Envie um arquivo .xlsx de até 2 MB.');
-    if (monday(v.week) !== v.week) throw Error('Escolha uma segunda-feira.');
+    if (!/^\d{4}-\d{2}$/.test(v.month)) throw Error('Informe o mês.');
     const wb = XLSX.read(await file.arrayBuffer());
-    const rows = parse(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' }), emps, v.week), bad = rows.filter(r => r.errors.length).length;
-    if (!rows.length) throw Error('Planilha vazia.');
-    $('#p').innerHTML = `<p class="${bad ? 'err' : ''}">${rows.length} linhas, ${bad} com erro.</p><div id="pt"></div>${bad ? '<p>Corrija a planilha e envie novamente.</p>' : '<button id="ok">Confirmar importação</button>'}`;
-    table($('#pt'), [['Linha', r => r.line], ['Funcionário', r => r.name], ['Data', r => r.data.day], ['Jornada', r => r.data.is_off ? 'Folga' : `${r.data.start_time || '?'} às ${r.data.end_time || '?'}`], ['Intervalo', r => r.data.break_start ? `${r.data.break_start} às ${r.data.break_end}` : ''], ['Observação', r => r.data.note], ['Erros', r => r.errors.join('; ')]], rows);
-    if (!bad) $('#ok').onclick = async () => {
-      const args = { p_week: v.week, p_file: file.name, p_rows: rows.map(r => r.data), p_replace: false };
-      let { error } = await db.rpc('import_schedule', args);
-      if (error?.message === 'JA_EXISTE') {
-        if (!confirm('Já há escala nesta semana. Substituir a dos funcionários desta planilha?')) return;
-        ({ error } = await db.rpc('import_schedule', { ...args, p_replace: true }));
-      }
-      if (error) return fail(error);
-      alert('Escala importada.'); reload().catch(fail);
+    const sheets = wb.SheetNames.map(name => ({ name, rows: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '' }) }));
+    const { people, problems } = parseScale(sheets, emps, cs), rows = expandMonth(people, v.month);
+    $('#p').innerHTML = `<p>${people.length} funcionários prontos (${rows.length} dias). ${problems.length} linhas com problema, que não serão importadas.</p>${rows.length ? '<button id="ok">Confirmar importação</button>' : ''}<div id="pp"></div><h2>Prontos</h2><div id="pt"></div>`;
+    if (problems.length) table($('#pp'), [['Aba', r => r.sheet], ['Nome', r => r.name], ['Problema', r => r.error]], problems);
+    table($('#pt'), [['Nome', r => r.name], ...DAYS.map((d, i) => [d.slice(0, 3), r => { const c = r.week[i]; return !c ? '' : c.is_off ? c.note || 'Folga' : `${c.start_time} ${c.end_time}`; }])], people);
+    if (rows.length) $('#ok').onclick = async () => {
+      if (!confirm('Importar? Dias já preenchidos neste mês serão substituídos.')) return;
+      $('#ok').disabled = true;
+      try {
+        const imp = await run(db.from('imports').insert({ file_name: file.name, week_start: v.month + '-01', row_count: rows.length, created_by: me.id }).select().single());
+        for (let i = 0; i < rows.length; i += 500)
+          await run(db.from('shifts').upsert(rows.slice(i, i + 500).map(r => ({ ...r, import_id: imp.id })), { onConflict: 'employee_id,day' }));
+        alert('Escala importada.'); await reload();
+      } catch (x) { fail(x); $('#ok').disabled = false; }
     };
   });
   f.xlsx.accept = '.xlsx';
-  table($('#t'), [['Arquivo', r => r.file_name], ['Semana', r => fmt(r.week_start + 'T12:00')], ['Linhas', r => r.row_count], ['Enviado em', r => fmt(r.created_at)]], history);
+  table($('#t'), [['Arquivo', r => r.file_name], ['Início', r => fmt(r.week_start + 'T12:00')], ['Dias', r => r.row_count], ['Enviado em', r => fmt(r.created_at)]], history);
 }
 async function schedules(el) {
   const list = await run(db.from('employees').select().order('name'));
