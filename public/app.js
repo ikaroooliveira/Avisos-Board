@@ -13,12 +13,13 @@ const hm = t => t ? t.slice(0, 5) : '';
 let me = null, admin = false, recovering = /type=(invite|recovery)/.test(location.hash) || location.pathname === '/nova-senha';
 let linkError = /error(_code)?=/.test(location.hash);
 
-function header(b, links) {
+function header(b, links, mural) {
+  $('#top').className = mural && b?.logo_path ? 'mural' : '';
   // cor clara é escurecida para manter o texto dos botões legível
   let c = b?.color || '#0c3c84', rgb = c.slice(1).match(/../g).map(x => parseInt(x, 16));
   if (.299 * rgb[0] + .587 * rgb[1] + .114 * rgb[2] > 140) c = `color-mix(in srgb, ${c} 65%, black)`;
   document.documentElement.style.setProperty('--c', c);
-  $('#top').innerHTML = (b?.logo_path ? `<img src="${esc(logo(b.logo_path))}" alt="">` : '') + `<strong>${esc(b?.name || 'Avisos Board')}</strong>` +
+  $('#top').innerHTML = (b?.logo_path ? `<img src="${esc(logo(b.logo_path))}" alt="${esc(b.name)}">` : '') + (mural && b?.logo_path ? '' : `<strong>${esc(b?.name || 'Avisos Board')}</strong>`) +
     (links || []).map(([p, t]) => `<button class="alt" data-go="${p}">${t}</button>`).join('') +
     (me ? '<button class="alt" id="pw">Alterar senha</button><button class="alt" id="out">Sair</button>' : '');
   document.querySelectorAll('[data-go]').forEach(e => e.onclick = () => go(e.dataset.go));
@@ -71,8 +72,8 @@ function newPassword() {
 async function mural(slug) {
   const b = (await run(db.rpc('branding', { p_slug: slug })))[0];
   if (!b) { header(null); app.innerHTML = '<h1>Empresa não encontrada</h1>'; return; }
-  if (!me) { sessionStorage.next = '/' + slug; login(); header(b); return; }
-  header(b, [admin ? ['/admin', 'Painel'] : ['/escala', 'Minha Escala']]);
+  if (!me) { sessionStorage.next = '/' + slug; login(); header(b, [], true); return; }
+  header(b, [admin ? ['/admin', 'Painel'] : ['/escala', 'Minha Escala']], true);
   const c = (await run(db.from('companies').select('id').eq('slug', slug)))[0];
   if (!c) { app.innerHTML = '<p>Sua conta não tem acesso a este mural.</p>'; return; }
   const list = await run(db.from('notices').select().or(`company_id.is.null,company_id.eq.${c.id}`)
